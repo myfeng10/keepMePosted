@@ -324,6 +324,7 @@ export default function SessionDashboard() {
   const [viewMode, setViewMode] = useState<"focus" | "army">("focus");
   const [paused, setPaused] = useState(false);
   const [pickerError, setPickerError] = useState("");
+  const [discovering, setDiscovering] = useState(true);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatInput, setChatInput] = useState("");
@@ -333,7 +334,6 @@ export default function SessionDashboard() {
     "idle" | "connecting" | "connected" | "error"
   >("idle");
   const [realtimeError, setRealtimeError] = useState("");
-  const fallbackInput = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const monitoredRef = useRef<SessionCandidate[]>([]);
   const peerRef = useRef<RTCPeerConnection | null>(null);
@@ -371,69 +371,101 @@ export default function SessionDashboard() {
 
   const loadHandles = useCallback(async (handles: LocalFileHandle[]) => {
     setPickerError("");
-    const loaded: SessionCandidate[] = [];
-    for (const handle of handles) {
-      const file = await handle.getFile();
-      loaded.push({
-        handle,
-        snapshot: parseJsonl(
-          await file.text(),
-          file.name,
-          file.lastModified,
-        ),
-        size: file.size,
-      });
-    }
+    const loaded = (
+      await Promise.allSettled(
+        handles.map(async (handle): Promise<SessionCandidate> => {
+          const file = await handle.getFile();
+          return {
+            handle,
+            snapshot: parseJsonl(
+              await file.text(),
+              file.name,
+              file.lastModified,
+            ),
+            size: file.size,
+          };
+        }),
+      )
+    )
+      .filter(
+        (result): result is PromiseFulfilledResult<SessionCandidate> =>
+          result.status === "fulfilled",
+      )
+      .map((result) => result.value);
     loaded.sort((a, b) => b.snapshot.modifiedAt - a.snapshot.modifiedAt);
     setCandidates(loaded);
-    setChosenIds(loaded.map((candidate) => candidate.snapshot.id));
+    setChosenIds([]);
   }, []);
 
-  const chooseFiles = useCallback(async () => {
-    if (!window.showOpenFilePicker) {
-      fallbackInput.current?.click();
-      return;
-    }
+  const discoverSessions = useCallback(async () => {
+    setDiscovering(true);
+    setPickerError("");
     try {
-      const handles = await window.showOpenFilePicker({
-        multiple: true,
-        types: [
-          {
-            description: "Agent session JSONL",
-            accept: {
-              "application/json": [".jsonl"],
-              "text/plain": [".jsonl"],
-            },
-          },
-        ],
-      });
+      let response = await fetch("/api/local-sessions", { cache: "no-store" });
+      if (!response.ok) {
+        response = await fetch("/api/sessions", { cache: "no-store" });
+      }
+      const payload = (await response.json()) as {
+        sessions?: Array<{
+          id: string;
+          filename: string;
+          source: "codex";
+          modifiedAt: number;
+          size: number;
+          readUrl?: string;
+        }>;
+        error?: string;
+      };
+      if (!response.ok) {
+        throw new Error(payload.error || "Session discovery failed.");
+      }
+      const sessions = payload.sessions || [];
+      if (!sessions.length) {
+        setCandidates([]);
+        setPickerError(
+          payload.error ||
+            "No recent JSONL sessions were found on this machine.",
+        );
+        return;
+      }
       await loadHandles(
-        handles.map((handle) => ({
-          name: handle.name,
-          getFile: () => handle.getFile(),
+        sessions.map((session) => ({
+          name: session.filename,
+          getFile: async () => {
+            const result = await fetch(
+              session.readUrl ||
+                `/api/sessions?id=${encodeURIComponent(session.id)}`,
+              { cache: "no-store" },
+            );
+            if (!result.ok) {
+              const error = (await result.json()) as { error?: string };
+              throw new Error(error.error || "Session could not be read.");
+            }
+            return new File([await result.text()], session.filename, {
+              type: "application/x-ndjson",
+              lastModified: Number(
+                result.headers.get("x-session-modified") || session.modifiedAt,
+              ),
+            });
+          },
           live: true,
         })),
       );
     } catch (error) {
-      if ((error as Error)?.name !== "AbortError") {
-        setPickerError("I couldn’t read those files. Try selecting them again.");
-      }
+      setCandidates([]);
+      setPickerError(
+        (error as Error).message ||
+          "I couldn’t read the local session history.",
+      );
+    } finally {
+      setDiscovering(false);
     }
   }, [loadHandles]);
 
-  const handleFallbackFiles = useCallback(
-    async (files: FileList | null) => {
-      if (!files?.length) return;
-      await loadHandles(
-        Array.from(files).map((file) => ({
-          name: file.name,
-          getFile: async () => file,
-          live: false,
-        })),
-      );
-    },
-    [loadHandles],
-  );
+  useEffect(() => {
+    const timer = window.setTimeout(() => void discoverSessions(), 0);
+    return () => window.clearTimeout(timer);
+  }, [discoverSessions]);
 
   const startMonitoring = useCallback(() => {
     const selected = candidates.filter((candidate) =>
@@ -942,15 +974,6 @@ export default function SessionDashboard() {
 
   return (
     <main className="observer-shell dashboard-shell">
-      <input
-        ref={fallbackInput}
-        className="sr-only"
-        type="file"
-        accept=".jsonl,application/json,text/plain"
-        multiple
-        onChange={(event) => void handleFallbackFiles(event.target.files)}
-      />
-
       {!monitored.length && (
         <section className="session-gate" aria-labelledby="session-gate-title">
           <div className="gate-kicker">
@@ -959,15 +982,21 @@ export default function SessionDashboard() {
           </div>
           <h1 id="session-gate-title">Choose the sessions to manage</h1>
           <p>
-            Select Codex or Claude <code>.jsonl</code> sessions. Each selected
-            file becomes a live context window in the control room.
+            Window Seat reads recent Codex tasks from{" "}
+            <code>~/.codex/sessions</code>. Select the ones you want in the
+            control room.
           </p>
           <div className="gate-actions">
-            <button className="primary-button" type="button" onClick={chooseFiles}>
-              Choose JSONL files
+            <button
+              className="primary-button"
+              type="button"
+              disabled={discovering}
+              onClick={() => void discoverSessions()}
+            >
+              {discovering ? "Finding sessions…" : "Refresh recent sessions"}
             </button>
             <button className="ghost-button" type="button" onClick={loadDemo}>
-              Load three demo agents
+              Use demo sessions
             </button>
           </div>
           {pickerError && <p className="error-copy">{pickerError}</p>}
@@ -1006,7 +1035,13 @@ export default function SessionDashboard() {
                       <span className="session-card-meta">
                         {candidate.snapshot.workspace} ·{" "}
                         {candidate.snapshot.turns} turns ·{" "}
-                        {numberShort(candidate.snapshot.inWindow)} tokens
+                        {numberShort(candidate.snapshot.inWindow)} tokens ·{" "}
+                        {new Date(
+                          candidate.snapshot.modifiedAt,
+                        ).toLocaleTimeString([], {
+                          hour: "numeric",
+                          minute: "2-digit",
+                        })}
                       </span>
                     </button>
                   );
@@ -1024,8 +1059,8 @@ export default function SessionDashboard() {
             </>
           )}
           <p className="privacy-note">
-            Sessions stay local in this browser. Chat Live receives only the
-            reduced status of the sessions you selected.
+            Reading the local session history automatically. Chat Live receives
+            only the reduced status of the sessions you select.
           </p>
         </section>
       )}

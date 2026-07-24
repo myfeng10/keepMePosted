@@ -30,8 +30,8 @@ test("server-renders the Window Seat session picker", async () => {
   const html = await response.text();
   assert.match(html, /<title>Window Seat — Live agent context<\/title>/i);
   assert.match(html, /Choose the sessions to manage/);
-  assert.match(html, /Choose JSONL files/);
-  assert.match(html, /Load three demo agents/);
-  assert.match(html, /Sessions stay local in this browser/);
+  assert.match(html, /Finding sessions/);
+  assert.match(html, /Use demo sessions/);
+  assert.match(html, /Reading the local session history automatically/);
   assert.doesNotMatch(html, /sk-proj-|octen-[a-z0-9]{20,}/i);
 });
